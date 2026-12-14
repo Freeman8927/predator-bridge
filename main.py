@@ -101,6 +101,12 @@ class WebhookPayload(BaseModel):
     positions: List[Dict[str, Any]] = Field(default_factory=list)
     lastMessage: Optional[str] = ""
     lastMessageAt: Optional[float] = 0.0
+    serverRequestsToday: Optional[int] = None
+    serverRequestsLimit: Optional[int] = None
+    serverRequestsRejectedToday: Optional[int] = None
+    serverRequestsPerMin: Optional[int] = None
+    serverRequestsBlocked: Optional[bool] = None
+    serverRequestDate: Optional[str] = None
 
 # ==============================================================================
 # IN-MEMORY STATE
