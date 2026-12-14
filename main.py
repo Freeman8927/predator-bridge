@@ -132,6 +132,31 @@ FILL_ECHOES: List[Dict[str, Any]] = []
 # Stores the dynamic symbol list from the VPS
 AVAILABLE_SYMBOLS: List[str] = ["XAUUSD", "BTCUSD", "EURUSD"]
 
+FUNDAMENTAL_STATE: Dict[str, Any] = {
+    "config": {
+        "enabled": True,
+        "blackoutEnabled": True,
+        "showChartMarkers": True,
+        "showCountdown": True,
+        "postNewsMonitoringEnabled": True,
+        "blackoutMinutesBefore": 10,
+        "blackoutMinutesAfter": 10,
+        "blockHighImpact": True,
+        "blockMediumImpact": True,
+        "blockLowImpact": False,
+        "postNewsMonitorMinutes": 30,
+        "localTimezone": "UTC",
+        "utcOffsetMinutes": 0,
+    },
+    "mt5_events": [],
+    "manual_events": [],
+    "calendar_status": "UNKNOWN",
+    "calendar_message": "",
+    "last_sync_utc": "",
+    "post_news": {},
+    "lock_status": {"isBlocked": False, "reason": ""},
+}
+
 WAKE_EA_TIMEOUT: float = 0.0
 
 # ==============================================================================
@@ -425,17 +450,18 @@ async def check_wake_ea():
 # ==============================================================================
 # ALERTS (FIXED)
 # ==============================================================================
-def _send_ntfy_alert(title: str, message: str, priority: str = "high", tags: str = "bell,chart_with_upwards_trend"):
+def _send_ntfy_alert(title: str, message: str, priority: str = "high", tags: str = "bell,chart_with_upwards_trend") -> bool:
     try:
         safe_title = (title or "Price Alert").encode("ascii", "ignore").decode("ascii").strip() or "Price Alert"
-        requests.post(
+        resp = requests.post(
             NTFY_URL,
             data=message.encode("utf-8"),
             headers={"Title": safe_title, "Priority": priority, "Tags": tags},
             timeout=5,
         )
+        return resp.status_code < 400
     except Exception:
-        pass
+        return False
 
 @app.post("/api/alerts")
 async def create_alert(alert: AlertCreate, _: None = Depends(rate_limit)):
@@ -473,7 +499,9 @@ async def notify_alert(request: Request, _: None = Depends(rate_limit)):
         else f"{sym} crossed {cond} {price_val:.2f}" + (f" ({note})" if note else "")
     )
     tags = "bell,chart_with_downwards_trend" if "BEARISH" in cond or cond == "BELOW" else "bell,chart_with_upwards_trend"
-    await asyncio.to_thread(_send_ntfy_alert, title, msg, "high", tags)
+    ok = await asyncio.to_thread(_send_ntfy_alert, title, msg, "high", tags)
+    if not ok:
+        raise HTTPException(status_code=502, detail="Failed to deliver ntfy alert")
     return {"status": "sent"}
 
 @app.get("/api/alerts/history")
@@ -526,6 +554,78 @@ async def fill_echo(fill: FillEcho, _: None = Depends(bridge_auth)):
 @app.get("/api/fills")
 async def get_fills(_: None = Depends(rate_limit)):
     return {"fills": FILL_ECHOES}
+
+# ==============================================================================
+# FUNDAMENTAL EVENTS FILTER RELAY
+# ==============================================================================
+@app.post("/api/fundamental/mt5_events")
+async def post_fundamental_mt5_events(request: Request, _: None = Depends(bridge_auth)):
+    payload = await request.json()
+    async with _state_lock:
+        if isinstance(payload.get("events"), list):
+            FUNDAMENTAL_STATE["mt5_events"] = payload["events"]
+        if "calendar_status" in payload:
+            FUNDAMENTAL_STATE["calendar_status"] = payload["calendar_status"]
+        if "calendar_message" in payload:
+            FUNDAMENTAL_STATE["calendar_message"] = payload["calendar_message"]
+        FUNDAMENTAL_STATE["last_sync_utc"] = payload.get("synced_at_utc") or datetime.now(timezone.utc).isoformat()
+    return {"status": "ok", "count": len(FUNDAMENTAL_STATE["mt5_events"])}
+
+@app.post("/api/fundamental/manual_events")
+async def post_fundamental_manual_events(request: Request, _: None = Depends(rate_limit)):
+    payload = await request.json()
+    async with _state_lock:
+        if isinstance(payload.get("events"), list):
+            FUNDAMENTAL_STATE["manual_events"] = payload["events"]
+    return {"status": "ok", "count": len(FUNDAMENTAL_STATE["manual_events"])}
+
+@app.post("/api/fundamental/config")
+async def post_fundamental_config(request: Request, _: None = Depends(rate_limit)):
+    payload = await request.json()
+    async with _state_lock:
+        if isinstance(payload, dict):
+            FUNDAMENTAL_STATE["config"].update(payload)
+    return {"status": "ok", "config": FUNDAMENTAL_STATE["config"]}
+
+@app.get("/api/fundamental/config")
+async def get_fundamental_config(_: None = Depends(rate_limit)):
+    return {"status": "ok", "config": FUNDAMENTAL_STATE["config"]}
+
+@app.post("/api/fundamental/post_news")
+async def post_fundamental_post_news(request: Request, _: None = Depends(bridge_auth)):
+    payload = await request.json()
+    async with _state_lock:
+        if isinstance(payload.get("post_news"), dict):
+            FUNDAMENTAL_STATE["post_news"] = payload["post_news"]
+        if isinstance(payload.get("lock_status"), dict):
+            FUNDAMENTAL_STATE["lock_status"] = payload["lock_status"]
+    return {"status": "ok"}
+
+@app.get("/api/fundamental/events")
+async def get_fundamental_events(_: None = Depends(rate_limit)):
+    return {
+        "status": "ok",
+        "config": FUNDAMENTAL_STATE["config"],
+        "mt5_events": FUNDAMENTAL_STATE["mt5_events"],
+        "manual_events": FUNDAMENTAL_STATE["manual_events"],
+        "calendar_status": FUNDAMENTAL_STATE["calendar_status"],
+        "calendar_message": FUNDAMENTAL_STATE["calendar_message"],
+        "last_sync_utc": FUNDAMENTAL_STATE["last_sync_utc"],
+        "post_news": FUNDAMENTAL_STATE["post_news"],
+        "lock_status": FUNDAMENTAL_STATE["lock_status"],
+    }
+
+@app.get("/api/fundamental/status")
+async def get_fundamental_status(_: None = Depends(rate_limit)):
+    return {
+        "status": "ok",
+        "config": FUNDAMENTAL_STATE["config"],
+        "calendar_status": FUNDAMENTAL_STATE["calendar_status"],
+        "calendar_message": FUNDAMENTAL_STATE["calendar_message"],
+        "last_sync_utc": FUNDAMENTAL_STATE["last_sync_utc"],
+        "post_news": FUNDAMENTAL_STATE["post_news"],
+        "lock_status": FUNDAMENTAL_STATE["lock_status"],
+    }
 
 # ==============================================================================
 # HEALTH
