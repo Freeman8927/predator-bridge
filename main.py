@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from collections import defaultdict
 
+import requests
 from fastapi import FastAPI, Request, HTTPException, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -67,6 +68,7 @@ class ExecuteTrade(BaseModel):
 
 class AlertCreate(BaseModel):
     id: Optional[str] = None
+    clientRef: Optional[str] = None
     symbol: str
     price: float
     condition: str = Field(pattern=r"^(above|below|crosses)$")
@@ -115,7 +117,10 @@ CHART_DATA: Dict[str, Any] = {
     "candles": [], "visuals": {}, "updated_at": "",
 }
 
+NTFY_URL = os.environ.get("NTFY_URL", "https://ntfy.sh/market-predator-alerts")
+
 ACTIVE_ALERTS: List[Dict[str, Any]] = []
+FIRED_ALERTS: List[Dict[str, Any]] = []
 PENDING_COMMANDS: List[Dict[str, Any]] = []
 PENDING_HISTORY: Optional[Dict[str, Any]] = None
 HISTORY_RESPONSE: List[Dict[str, Any]] = []
@@ -420,26 +425,84 @@ async def check_wake_ea():
 # ==============================================================================
 # ALERTS (FIXED)
 # ==============================================================================
+def _send_ntfy_alert(title: str, message: str, priority: str = "high", tags: str = "bell,chart_with_upwards_trend"):
+    try:
+        safe_title = (title or "Price Alert").encode("ascii", "ignore").decode("ascii").strip() or "Price Alert"
+        requests.post(
+            NTFY_URL,
+            data=message.encode("utf-8"),
+            headers={"Title": safe_title, "Priority": priority, "Tags": tags},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
 @app.post("/api/alerts")
 async def create_alert(alert: AlertCreate, _: None = Depends(rate_limit)):
     global ACTIVE_ALERTS
     async with _state_lock:
+        c_ref = alert.clientRef or alert.id
         new_alert = {
             "id": str(uuid.uuid4()),
-            "clientRef": alert.id,
+            "clientRef": c_ref,
             "symbol": alert.symbol.upper(),
             "price": float(alert.price),
             "condition": alert.condition,
             "note": alert.note,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        ACTIVE_ALERTS = [a for a in ACTIVE_ALERTS if a.get("clientRef") != new_alert["clientRef"]]
+        ACTIVE_ALERTS = [a for a in ACTIVE_ALERTS if a.get("clientRef") != c_ref and a.get("id") != c_ref]
         ACTIVE_ALERTS.append(new_alert)
     return {"status": "ok", "alert": new_alert}
 
 @app.get("/api/alerts")
 async def get_alerts(_: None = Depends(rate_limit)):
     return {"alerts": ACTIVE_ALERTS}
+
+@app.post("/api/alerts/notify")
+async def notify_alert(request: Request, _: None = Depends(rate_limit)):
+    data = await request.json()
+    sym = str(data.get("symbol", "ALERT")).upper()
+    price_val = float(data.get("price", 0) or 0)
+    cond = str(data.get("condition", "reached")).upper()
+    note = str(data.get("note", "") or "").strip()
+    is_reversal = "REVERSAL" in cond
+    title = f"Candle Alert: {sym}" if is_reversal else f"Price Alert: {sym}"
+    msg = (
+        f"{note} @ {price_val:.2f}" if (is_reversal and note)
+        else f"{sym} crossed {cond} {price_val:.2f}" + (f" ({note})" if note else "")
+    )
+    tags = "bell,chart_with_downwards_trend" if "BEARISH" in cond or cond == "BELOW" else "bell,chart_with_upwards_trend"
+    await asyncio.to_thread(_send_ntfy_alert, title, msg, "high", tags)
+    return {"status": "sent"}
+
+@app.get("/api/alerts/history")
+async def get_alerts_history(_: None = Depends(rate_limit)):
+    return {"history": FIRED_ALERTS}
+
+@app.post("/api/alerts/fired")
+async def record_fired_alert(request: Request, _: None = Depends(rate_limit)):
+    global FIRED_ALERTS, ACTIVE_ALERTS
+    data = await request.json()
+    fired_id = str(data.get("id") or f"fired_{data.get('symbol', 'alert')}_{int(time.time())}")
+    orig_id = str(data.get("originalId") or data.get("id") or "")
+    fired_item = {
+        "id": fired_id,
+        "originalId": orig_id,
+        "symbol": str(data.get("symbol", "XAUUSD")).upper(),
+        "price": float(data.get("price", 0) or 0),
+        "condition": str(data.get("condition", "above")).lower(),
+        "note": str(data.get("note", "")),
+        "firedAt": data.get("firedAt", datetime.now(timezone.utc).isoformat()),
+        "reason": str(data.get("reason", "Target price reached")),
+    }
+    async with _state_lock:
+        FIRED_ALERTS = [f for f in FIRED_ALERTS if f.get("id") != fired_id]
+        FIRED_ALERTS.insert(0, fired_item)
+        FIRED_ALERTS = FIRED_ALERTS[:100]
+        if orig_id:
+            ACTIVE_ALERTS = [a for a in ACTIVE_ALERTS if a.get("id") != orig_id and a.get("clientRef") != orig_id]
+    return {"status": "ok", "fired": fired_item}
 
 @app.delete("/api/alerts/{alert_id}")
 async def delete_alert(alert_id: str, _: None = Depends(rate_limit)):
