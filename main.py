@@ -69,10 +69,22 @@ class ExecuteTrade(BaseModel):
 class AlertCreate(BaseModel):
     id: Optional[str] = None
     clientRef: Optional[str] = None
+    alertType: Optional[str] = "price"
     symbol: str
-    price: float
-    condition: str = Field(pattern=r"^(above|below|crosses)$")
+    price: float = 0.0
+    condition: str = Field(default="above", pattern=r"^(above|below|crosses)$")
     note: str = Field(default="", max_length=500)
+    timeframe: Optional[str] = None
+    direction: Optional[str] = None
+    minSeriesLength: Optional[int] = None
+    startTime: Optional[str] = None
+    endTime: Optional[str] = None
+    tzOffsetMinutes: Optional[int] = None
+    brokerOffsetMs: Optional[int] = None
+    oneShot: Optional[bool] = None
+    lastTriggeredCandleTs: Optional[int] = None
+    lastTriggeredAt: Optional[str] = None
+    createdAt: Optional[str] = None
 
 class FillEcho(BaseModel):
     alert_id: str = ""
@@ -161,6 +173,14 @@ FUNDAMENTAL_STATE: Dict[str, Any] = {
     "last_sync_utc": "",
     "post_news": {},
     "lock_status": {"isBlocked": False, "reason": ""},
+    "preferences": {
+        "pairs": [],
+        "currencies": [],
+        "impacts": ["HIGH", "MEDIUM"],
+        "source": "ALL",
+        "timeScope": "UPCOMING",
+        "searchQuery": "",
+    },
 }
 
 WAKE_EA_TIMEOUT: float = 0.0
@@ -474,16 +494,38 @@ async def create_alert(alert: AlertCreate, _: None = Depends(rate_limit)):
     global ACTIVE_ALERTS
     async with _state_lock:
         c_ref = alert.clientRef or alert.id
-        new_alert = {
-            "id": str(uuid.uuid4()),
+        a_type = (alert.alertType or "price").strip().lower()
+        new_alert: Dict[str, Any] = {
+            "id": str(alert.id or c_ref or uuid.uuid4()),
             "clientRef": c_ref,
+            "alertType": a_type,
             "symbol": alert.symbol.upper(),
-            "price": float(alert.price),
+            "price": float(alert.price or 0),
             "condition": alert.condition,
             "note": alert.note,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": alert.createdAt or datetime.now(timezone.utc).isoformat(),
         }
-        ACTIVE_ALERTS = [a for a in ACTIVE_ALERTS if a.get("clientRef") != c_ref and a.get("id") != c_ref]
+        if a_type == "candle_reversal":
+            new_alert.update({
+                "timeframe": (alert.timeframe or "M5").upper(),
+                "direction": alert.direction or "bullish",
+                "minSeriesLength": max(2, int(alert.minSeriesLength or 2)),
+                "startTime": alert.startTime or "14:00",
+                "endTime": alert.endTime or "18:00",
+                "tzOffsetMinutes": int(alert.tzOffsetMinutes or 0),
+                "oneShot": bool(alert.oneShot),
+            })
+            if alert.brokerOffsetMs is not None:
+                new_alert["brokerOffsetMs"] = int(alert.brokerOffsetMs)
+            if alert.lastTriggeredCandleTs is not None:
+                new_alert["lastTriggeredCandleTs"] = int(alert.lastTriggeredCandleTs)
+            if alert.lastTriggeredAt is not None:
+                new_alert["lastTriggeredAt"] = alert.lastTriggeredAt
+        ACTIVE_ALERTS = [
+            a for a in ACTIVE_ALERTS
+            if (not c_ref or (a.get("clientRef") != c_ref and a.get("id") != c_ref))
+            and a.get("id") != new_alert["id"]
+        ]
         ACTIVE_ALERTS.append(new_alert)
     return {"status": "ok", "alert": new_alert}
 
@@ -520,9 +562,12 @@ async def record_fired_alert(request: Request, _: None = Depends(rate_limit)):
     data = await request.json()
     fired_id = str(data.get("id") or f"fired_{data.get('symbol', 'alert')}_{int(time.time())}")
     orig_id = str(data.get("originalId") or data.get("id") or "")
+    a_type = str(data.get("alertType") or "price").lower()
+    is_one_shot = bool(data.get("oneShot")) or a_type != "candle_reversal"
     fired_item = {
         "id": fired_id,
         "originalId": orig_id,
+        "alertType": a_type,
         "symbol": str(data.get("symbol", "XAUUSD")).upper(),
         "price": float(data.get("price", 0) or 0),
         "condition": str(data.get("condition", "above")).lower(),
@@ -530,13 +575,36 @@ async def record_fired_alert(request: Request, _: None = Depends(rate_limit)):
         "firedAt": data.get("firedAt", datetime.now(timezone.utc).isoformat()),
         "reason": str(data.get("reason", "Target price reached")),
     }
+    if a_type == "candle_reversal":
+        for opt_key in ("timeframe", "direction", "triggeredDirection", "minSeriesLength", "seriesCount", "candleTimestamp", "startTime", "endTime", "tzOffsetMinutes", "oneShot"):
+            if data.get(opt_key) is not None:
+                fired_item[opt_key] = data.get(opt_key)
     async with _state_lock:
         FIRED_ALERTS = [f for f in FIRED_ALERTS if f.get("id") != fired_id]
         FIRED_ALERTS.insert(0, fired_item)
         FIRED_ALERTS = FIRED_ALERTS[:100]
         if orig_id:
-            ACTIVE_ALERTS = [a for a in ACTIVE_ALERTS if a.get("id") != orig_id and a.get("clientRef") != orig_id]
+            if is_one_shot:
+                ACTIVE_ALERTS = [a for a in ACTIVE_ALERTS if a.get("id") != orig_id and a.get("clientRef") != orig_id]
+            elif data.get("candleTimestamp") is not None:
+                for a in ACTIVE_ALERTS:
+                    if a.get("id") == orig_id or a.get("clientRef") == orig_id:
+                        a["lastTriggeredCandleTs"] = int(data.get("candleTimestamp"))
+                        a["lastTriggeredAt"] = fired_item["firedAt"]
     return {"status": "ok", "fired": fired_item}
+
+@app.post("/api/alerts/{alert_id}/triggered")
+async def mark_alert_triggered(alert_id: str, request: Request, _: None = Depends(rate_limit)):
+    data = await request.json()
+    candle_ts = data.get("lastTriggeredCandleTs")
+    fired_at = data.get("lastTriggeredAt") or datetime.now(timezone.utc).isoformat()
+    async with _state_lock:
+        for a in ACTIVE_ALERTS:
+            if a.get("id") == alert_id or a.get("clientRef") == alert_id:
+                if candle_ts is not None:
+                    a["lastTriggeredCandleTs"] = int(candle_ts)
+                a["lastTriggeredAt"] = fired_at
+    return {"status": "ok"}
 
 @app.delete("/api/alerts/{alert_id}")
 async def delete_alert(alert_id: str, _: None = Depends(rate_limit)):
@@ -597,6 +665,18 @@ async def post_fundamental_config(request: Request, _: None = Depends(rate_limit
 async def get_fundamental_config(_: None = Depends(rate_limit)):
     return {"status": "ok", "config": FUNDAMENTAL_STATE["config"]}
 
+@app.post("/api/fundamental/preferences")
+async def post_fundamental_preferences(request: Request, _: None = Depends(rate_limit)):
+    payload = await request.json()
+    async with _state_lock:
+        if isinstance(payload, dict):
+            FUNDAMENTAL_STATE["preferences"].update(payload)
+    return {"status": "ok", "preferences": FUNDAMENTAL_STATE["preferences"]}
+
+@app.get("/api/fundamental/preferences")
+async def get_fundamental_preferences(_: None = Depends(rate_limit)):
+    return {"status": "ok", "preferences": FUNDAMENTAL_STATE["preferences"]}
+
 @app.post("/api/fundamental/post_news")
 async def post_fundamental_post_news(request: Request, _: None = Depends(bridge_auth)):
     payload = await request.json()
@@ -612,6 +692,7 @@ async def get_fundamental_events(_: None = Depends(rate_limit)):
     return {
         "status": "ok",
         "config": FUNDAMENTAL_STATE["config"],
+        "preferences": FUNDAMENTAL_STATE["preferences"],
         "mt5_events": FUNDAMENTAL_STATE["mt5_events"],
         "manual_events": FUNDAMENTAL_STATE["manual_events"],
         "calendar_status": FUNDAMENTAL_STATE["calendar_status"],
@@ -626,6 +707,7 @@ async def get_fundamental_status(_: None = Depends(rate_limit)):
     return {
         "status": "ok",
         "config": FUNDAMENTAL_STATE["config"],
+        "preferences": FUNDAMENTAL_STATE["preferences"],
         "calendar_status": FUNDAMENTAL_STATE["calendar_status"],
         "calendar_message": FUNDAMENTAL_STATE["calendar_message"],
         "last_sync_utc": FUNDAMENTAL_STATE["last_sync_utc"],
