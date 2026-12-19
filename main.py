@@ -279,7 +279,7 @@ async def put_chart_config(cfg: ChartConfig, _: None = Depends(rate_limit)):
             or CHART_CONFIG["timeframe"] != cfg.timeframe
             or CHART_CONFIG["accountId"] != cfg.accountId
         )
-        if config_changed:
+        if config_changed or (cfg.cache_size == 0 and len(CHART_DATA.get("candles", [])) < 50):
             CHART_DATA["candles"] = []
             CHART_DATA["visuals"] = {}
             CHART_DATA["accountId"] = ""
@@ -314,6 +314,8 @@ async def patch_chart_config(update: ChartUpdate, _: None = Depends(rate_limit))
                 CHART_DATA["visuals"] = {}
 
             if not CHART_DATA["candles"]:
+                if len(update.candles) < 5:
+                    return {"status": "ignored", "reason": "awaiting_full_batch"}
                 CHART_DATA["candles"] = sorted(update.candles, key=lambda c: c.get("time", 0))
             else:
                 last_time = CHART_DATA["candles"][-1].get("time", 0)
