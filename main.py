@@ -244,32 +244,6 @@ def _infer_timeframe_from_candles(candles: List[Dict[str, Any]]) -> Optional[str
         return best_tf
     return None
 
-def _is_247_symbol(symbol: str) -> bool:
-    s = (symbol or "").upper()
-    return any(k in s for k in ("BTC", "ETH", "SOL", "XRP", "LTC", "DOGE", "BNB", "ADA", "AVAX", "VOLATILITY", "CRASH", "BOOM", "STEP", "JUMP", "RANGE", "DEX", "V10", "V25", "V50", "V75", "V100"))
-
-def _has_abnormal_recent_gap(candles: list, tf: str, symbol: str = "") -> bool:
-    if not candles or len(candles) < 2:
-        return False
-    tf_sec = TF_SECONDS.get(tf, 300)
-    is_247 = _is_247_symbol(symbol)
-    start_idx = max(1, len(candles) - 60)
-    max_weekday_gap = 4.5 * 86400 if tf == "D1" else (7.5 * 3600 if tf_sec >= 14400 else max(tf_sec * 2.5, 9000))
-    for i in range(start_idx, len(candles)):
-        prev_t = candles[i - 1].get("time")
-        curr_t = candles[i].get("time")
-        if not isinstance(prev_t, (int, float)) or not isinstance(curr_t, (int, float)):
-            continue
-        gap = curr_t - prev_t
-        if gap <= 0:
-            return True
-        if tf == "D1":
-            if gap > max_weekday_gap:
-                return True
-        elif gap >= max_weekday_gap and (is_247 or gap < 36 * 3600):
-            return True
-    return False
-
 # ==============================================================================
 # SYMBOLS ENDPOINT
 # ==============================================================================
@@ -291,9 +265,7 @@ async def get_symbols(_: None = Depends(rate_limit)):
 # ==============================================================================
 @app.get("/api/chart/config")
 async def get_chart_config(_: None = Depends(rate_limit)):
-    cached = CHART_DATA.get("candles", [])
-    has_gap = _has_abnormal_recent_gap(cached, CHART_CONFIG.get("timeframe", "M5"), CHART_CONFIG.get("symbol", ""))
-    return {**CHART_CONFIG, "cache_size": 0 if has_gap else len(cached)}
+    return {**CHART_CONFIG, "cache_size": len(CHART_DATA.get("candles", []))}
 
 @app.get("/api/chart_config", include_in_schema=False)
 async def get_chart_config_legacy(_: None = Depends(rate_limit)):
@@ -307,7 +279,7 @@ async def put_chart_config(cfg: ChartConfig, _: None = Depends(rate_limit)):
             or CHART_CONFIG["timeframe"] != cfg.timeframe
             or CHART_CONFIG["accountId"] != cfg.accountId
         )
-        if config_changed or (cfg.cache_size == 0 and len(CHART_DATA.get("candles", [])) < 50):
+        if config_changed:
             CHART_DATA["candles"] = []
             CHART_DATA["visuals"] = {}
             CHART_DATA["accountId"] = ""
@@ -342,10 +314,6 @@ async def patch_chart_config(update: ChartUpdate, _: None = Depends(rate_limit))
                 CHART_DATA["visuals"] = {}
 
             if not CHART_DATA["candles"]:
-                if len(update.candles) < 5:
-                    return {"status": "ignored", "reason": "awaiting_full_batch"}
-                CHART_DATA["candles"] = sorted(update.candles, key=lambda c: c.get("time", 0))
-            elif len(update.candles) >= 50 and _has_abnormal_recent_gap(CHART_DATA["candles"], push_tf, push_symbol) and not _has_abnormal_recent_gap(sorted(update.candles, key=lambda c: c.get("time", 0)), push_tf, push_symbol):
                 CHART_DATA["candles"] = sorted(update.candles, key=lambda c: c.get("time", 0))
             else:
                 last_time = CHART_DATA["candles"][-1].get("time", 0)
